@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+if ! remote_url=$(git remote get-url origin 2>/dev/null); then
+  echo 'renovate-me: run this inside a Git repository with an origin remote.' >&2
+  exit 1
+fi
+
+url_pattern='^(https?|ssh|git)://([^/@[:space:]]+@)?([[:alnum:].-]+)(:[0-9]+)?/(.+)$'
+scp_pattern='^([^/@:[:space:]]+@)?([[:alnum:].-]+):(.+)$'
+if [[ $remote_url =~ $url_pattern ]]; then
+  host=${BASH_REMATCH[3]}
+  repository=${BASH_REMATCH[5]}
+elif [[ $remote_url =~ $scp_pattern ]]; then
+  host=${BASH_REMATCH[2]}
+  repository=${BASH_REMATCH[3]}
+else
+  echo 'renovate-me: origin must use a supported Git remote URL.' >&2
+  exit 1
+fi
+
+repository=${repository%/}
+repository=${repository%.git}
+if [[ ! $repository =~ ^([[:alnum:]_.-]+/)+[[:alnum:]_.-]+$ || $repository == -* ]]; then
+  echo 'renovate-me: could not determine a repository path from origin.' >&2
+  exit 1
+fi
+
+shopt -s nocasematch
+case $host in
+  github.com) platform=github ;;
+  gitlab.com) platform=gitlab ;;
+  bitbucket.org) platform=bitbucket ;;
+  *)
+    printf 'renovate-me: unsupported Git host %s.\n' "$host" >&2
+    exit 1
+    ;;
+esac
+
+if [[ $platform == github ]]; then
+  if [[ -z ${RENOVATE_TOKEN:-} ]]; then
+    if ! RENOVATE_TOKEN=$(gh auth token --hostname github.com); then
+      echo 'renovate-me: sign in with gh or set RENOVATE_TOKEN.' >&2
+      exit 1
+    fi
+  fi
+  export RENOVATE_TOKEN
+  export GITHUB_COM_TOKEN="${GITHUB_COM_TOKEN:-$RENOVATE_TOKEN}"
+fi
+
+export RENOVATE_X_IGNORE_RE2=true
+
+exec renovate --platform="$platform" "$repository"
