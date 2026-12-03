@@ -1,52 +1,111 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-if ! remote_url=$(git remote get-url origin 2>/dev/null); then
-  echo 'renovate-me: run this inside a Git repository with an origin remote.' >&2
+fail() {
+  printf 'renovate-me: %s\n' "$*" >&2
   exit 1
-fi
+}
 
-url_pattern='^(https?|ssh|git)://([^/@[:space:]]+@)?([[:alnum:].-]+)(:[0-9]+)?/(.+)$'
-scp_pattern='^([^/@:[:space:]]+@)?([[:alnum:].-]+):(.+)$'
-if [[ $remote_url =~ $url_pattern ]]; then
-  host=${BASH_REMATCH[3]}
-  repository=${BASH_REMATCH[5]}
-elif [[ $remote_url =~ $scp_pattern ]]; then
-  host=${BASH_REMATCH[2]}
-  repository=${BASH_REMATCH[3]}
-else
-  echo 'renovate-me: origin must use a supported Git remote URL.' >&2
-  exit 1
-fi
+usage() {
+  cat <<'HELP'
+Usage: renovate-me [Renovate options...]
 
-repository=${repository%/}
-repository=${repository%.git}
-if [[ ! $repository =~ ^([[:alnum:]_.-]+/)+[[:alnum:]_.-]+$ || $repository == -* ]]; then
-  echo 'renovate-me: could not determine a repository path from origin.' >&2
-  exit 1
-fi
+Run Renovate for the current repository's origin.
+GitHub (including enterprise hosts), GitLab.com and Bitbucket.org are detected.
+For other platforms, set RENOVATE_PLATFORM explicitly.
 
-shopt -s nocasematch
-case $host in
-  github.com) platform=github ;;
-  gitlab.com) platform=gitlab ;;
-  bitbucket.org) platform=bitbucket ;;
-  *)
-    printf 'renovate-me: unsupported Git host %s.\n' "$host" >&2
-    exit 1
-    ;;
-esac
+Overrides:
+  RENOVATE_PLATFORM    Platform instead of the detected value.
+  RENOVATE_ENDPOINT    API endpoint instead of https://HOST/api/v3/ for GitHub Enterprise.
+  RENOVATE_TOKEN       Token instead of looking one up with gh for the API host.
+  GITHUB_COM_TOKEN     Public GitHub token; otherwise looked up with gh for github.com.
 
-if [[ $platform == github ]]; then
+Example:
+  RENOVATE_ENDPOINT=https://github.example.com/api/v3/ renovate-me --dry-run=full
+HELP
+}
+
+read_origin() {
+  local remote_url url_pattern scp_pattern
+  remote_url=$(git remote get-url origin 2>/dev/null) ||
+    fail 'run this inside a Git repository with an origin remote.'
+
+  url_pattern='^(https?|ssh|git)://([^/@[:space:]]+@)?([[:alnum:].-]+)(:[0-9]+)?/(.+)$'
+  scp_pattern='^([^/@:[:space:]]+@)?([[:alnum:].-]+):(.+)$'
+  if [[ $remote_url =~ $url_pattern ]]; then
+    host=${BASH_REMATCH[3]}
+    repository=${BASH_REMATCH[5]}
+    # An SSH port belongs to Git transport, not the API.
+    case ${BASH_REMATCH[1]} in
+      http|https) host+=${BASH_REMATCH[4]} ;;
+    esac
+  elif [[ $remote_url =~ $scp_pattern ]]; then
+    host=${BASH_REMATCH[2]}
+    repository=${BASH_REMATCH[3]}
+  else
+    fail 'origin must use a supported Git remote URL.'
+  fi
+
+  repository=${repository%/}
+  repository=${repository%.git}
+  [[ $repository =~ ^([[:alnum:]_.-]+/)+[[:alnum:]_.-]+$ && $repository != -* ]] ||
+    fail 'could not determine a repository path from origin.'
+}
+
+configure_platform() {
+  shopt -s nocasematch
+  case $host in
+    gitlab.com) platform=gitlab ;;
+    bitbucket.org) platform=bitbucket ;;
+    *) platform=github ;;
+  esac
+  platform=${RENOVATE_PLATFORM:-$platform}
+
+  if [[ $platform == github && $host != github.com ]]; then
+    export RENOVATE_ENDPOINT=${RENOVATE_ENDPOINT:-https://$host/api/v3/}
+  fi
+}
+
+configure_github_auth() {
+  local auth_host=$host endpoint_pattern
+  endpoint_pattern='^https?://([^/@[:space:]]+)(/|$)'
+  if [[ -n ${RENOVATE_ENDPOINT:-} ]]; then
+    [[ $RENOVATE_ENDPOINT =~ $endpoint_pattern ]] ||
+      fail 'RENOVATE_ENDPOINT must be an HTTP(S) URL without embedded credentials.'
+    auth_host=${BASH_REMATCH[1]}
+  fi
+
   if [[ -z ${RENOVATE_TOKEN:-} ]]; then
-    if ! RENOVATE_TOKEN=$(gh auth token --hostname github.com); then
-      echo 'renovate-me: sign in with gh or set RENOVATE_TOKEN.' >&2
-      exit 1
+    RENOVATE_TOKEN=$(gh auth token --hostname "$auth_host") ||
+      fail "sign in with gh for $auth_host or set RENOVATE_TOKEN."
+  fi
+  [[ -n $RENOVATE_TOKEN && $RENOVATE_TOKEN != metatron ]] ||
+    fail "gh did not return an API token for $auth_host; configure RENOVATE_TOKEN for this environment."
+  export RENOVATE_TOKEN
+
+  # Enterprise credentials must never be sent to public GitHub.
+  if [[ $auth_host == github.com || $auth_host == api.github.com ]]; then
+    export GITHUB_COM_TOKEN=${GITHUB_COM_TOKEN:-$RENOVATE_TOKEN}
+  elif [[ -z ${GITHUB_COM_TOKEN:-} ]]; then
+    if GITHUB_COM_TOKEN=$(gh auth token --hostname github.com 2>/dev/null); then
+      [[ $GITHUB_COM_TOKEN != metatron ]] || GITHUB_COM_TOKEN=
+      export GITHUB_COM_TOKEN
     fi
   fi
-  export RENOVATE_TOKEN
-  export GITHUB_COM_TOKEN="${GITHUB_COM_TOKEN:-$RENOVATE_TOKEN}"
-fi
+}
 
-export RENOVATE_X_IGNORE_RE2=true
+main() {
+  if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    usage
+    return
+  fi
+  read_origin
+  configure_platform
+  if [[ $platform == github ]]; then
+    configure_github_auth
+  fi
+  export RENOVATE_X_IGNORE_RE2=true
+  exec renovate --platform="$platform" --dependency-dashboard='{"enabled":false}' "$@" "$repository"
+}
 
-exec renovate --platform="$platform" --dependency-dashboard='{"enabled":false}' "$repository"
+main "$@"
