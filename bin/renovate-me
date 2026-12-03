@@ -49,4 +49,4 @@ fi
 
 export RENOVATE_X_IGNORE_RE2=true
 
-exec renovate --platform="$platform" "$repository"
+exec renovate --platform="$platform" --dependency-dashboard='{"enabled":false}' "$repository"
