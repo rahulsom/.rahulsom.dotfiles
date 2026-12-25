@@ -1,5 +1,6 @@
 #!/usr/bin/ruby
-#
+
+require 'io/console'
 
 class Colorizator
   COLOURS    = {default:    '38', black: '30', red: '31', green: '32', brown: '33', blue: '34', purple: '35',
@@ -52,9 +53,11 @@ end
 def render_tip(row, widths, field_name, width_key)
   tip_value = row[field_name] || ''
   padded = tip_value.ljust(widths[width_key])
-  # Dim the SHA to match separator styling while keeping author readable.
-  colored = padded.sub(/\A([0-9a-f]{7,40})/) { |sha| Colorizator.colorize(sha, :black) }
-  colored + Colorizator.colorize(' | ', :black)
+  color_tip(padded) + Colorizator.colorize(' | ', :black)
+end
+
+def color_tip(text)
+  text.sub(/\A([0-9a-f]{7,40})/) { |sha| Colorizator.colorize(sha, :black) }
 end
 
 def print_row(row, widths)
@@ -88,6 +91,144 @@ def print_type(json, header, type, widths)
     end
     json.find_all { |row| row[:type] == type }
         .each { |row| print_row(row, widths) }
+  end
+end
+
+def terminal_width
+  columns = ENV['COLUMNS'].to_i
+  return columns if columns > 0
+  return unless $stdout.tty?
+
+  columns = $stdout.winsize.last
+  columns if columns > 0
+rescue SystemCallError
+  nil
+end
+
+def display_width(text)
+  # Budget two cells for non-ASCII characters, including wide branch names.
+  text.each_char.sum { |char| char.ascii_only? ? 1 : 2 }
+end
+
+def short_age(age)
+  units = { 'second' => 's', 'minute' => 'm', 'hour' => 'h', 'day' => 'd',
+            'week' => 'w', 'month' => 'mo', 'year' => 'y' }
+  age.sub(/\A(\d+) (second|minute|hour|day|week|month|year)s? ago\z/) do
+    "#{$1}#{units.fetch($2)}"
+  end
+end
+
+def print_comment(text, columns, prefix = '# ')
+  line = ''
+  remaining = columns - prefix.length
+  text.each_char do |char|
+    width = display_width(char)
+    if width > remaining && !line.empty?
+      puts Colorizator.colorize(prefix, :black) + (block_given? ? yield(line) : line)
+      line = ''
+      remaining = columns - prefix.length
+    end
+    line += char
+    remaining -= width
+  end
+  puts Colorizator.colorize(prefix, :black) + (block_given? ? yield(line) : line)
+end
+
+def compact_delta(ahead, behind)
+  return ['', ''] unless ahead && behind
+
+  positive = "+#{ahead}"
+  negative = "-#{behind}"
+  plain = "#{positive}/#{negative}"
+  colored = Colorizator.colorize(positive, :green, :default, bold: ahead != 0) +
+            Colorizator.colorize('/', :black) +
+            Colorizator.colorize(negative, :red, :default, bold: behind != 0)
+  [plain, colored]
+end
+
+def compact_table_row(cells, widths, separator)
+  cells.zip(widths).map do |(plain, colored), width|
+    padding = ' ' * (width - display_width(plain))
+    colored + padding
+  end.join(separator)
+end
+
+def print_compact(data, columns)
+  groups = { local: 'Local', remote: 'Remote', tracked: 'Tracked' }
+  rows = data.select { |row| groups.key?(row[:type]) }
+  headings = ['Branch', 'Age', TRACKING_REMOTE, 'Target']
+  cells = rows.map do |row|
+    age = short_age(row[:age])
+    [[row[:branch], row[:branch]], [age, age],
+     compact_delta(row[:aheadOrigin], row[:behindOrigin]),
+     compact_delta(row[:aheadSync], row[:behindSync])]
+  end
+  widths = headings.each_index.map do |index|
+    ([display_width(headings[index])] + cells.map { |row| display_width(row[index].first) }).max
+  end
+  # Reserve space for the tip when the branch column can still hold short names.
+  longest_tip = rows.map { |row| display_width(row[:tip]) }.max || 0
+  fixed_width = 2 + widths.drop(1).sum + 3 * (widths.size - 1)
+  branch_budget = columns - fixed_width
+  branch_with_tip = branch_budget - 3 - longest_tip
+  branch_budget = branch_with_tip if longest_tip > 0 && branch_with_tip >= 16
+  stacked = columns - fixed_width < [widths.first, 16].min
+  widths[0] = [widths.first, branch_budget].min unless stacked
+
+  separator = Colorizator.colorize(' | ', :black)
+  prefix = Colorizator.colorize('# ', :black)
+  continuation = Colorizator.colorize('#   ', :black)
+  table_width = 2 + widths.sum + 3 * (widths.size - 1)
+  if stacked
+    table_width = table_width - widths.shift - 1
+    headings.shift
+  end
+
+  show_tip_heading = rows.any? do |row|
+    !row[:tip].empty? && table_width + 3 + display_width(row[:tip]) <= columns
+  end
+  header = compact_table_row(headings.map { |heading| [heading, heading] }, widths, separator)
+  header += separator + 'Tip' if show_tip_heading
+  puts
+  print_comment(data.last[:branch], columns)
+  groups.each do |type, heading|
+    section = rows.zip(cells).select { |row, _| row[:type] == type }
+    next if section.empty?
+
+    puts
+    puts prefix + Colorizator.colorize(heading, :white, :default, bold: true)
+    puts prefix + 'Branch' if stacked
+    puts (stacked ? continuation : prefix) + header.rstrip if table_width <= columns
+    section.each do |row, fields|
+      if stacked
+        print_comment(fields.shift.first, columns)
+      elsif display_width(row[:branch]) > widths.first
+        print_comment(row[:branch], columns)
+        fields[0] = ['', '']
+      end
+
+      if table_width > columns
+        fields.zip(headings).each do |(plain, colored), label|
+          next if plain.empty?
+
+          if display_width(label + plain) + 5 <= columns
+            puts continuation + "#{label} " + colored
+          else
+            print_comment("#{label} #{plain}", columns, '#   ')
+          end
+        end
+        print_comment(row[:tip], columns, '#   ') { |text| color_tip(text) } unless row[:tip].empty?
+      else
+        line = (stacked ? continuation : prefix) + compact_table_row(fields, widths, separator)
+        if !row[:tip].empty? && table_width + 3 + display_width(row[:tip]) <= columns
+          puts line + separator + color_tip(row[:tip])
+        else
+          puts line.rstrip
+          print_comment(row[:tip], columns, '#   ') { |text| color_tip(text) } unless row[:tip].empty?
+        end
+      end
+      puts row[:fix] if row[:fix]
+    end
   end
 end
 
@@ -286,8 +427,15 @@ data.append ({
   :type => :footer,
   :branch => "TARGET: #{SYNC_BRANCH}",
 })
-print_type(data, '', :header, widths)
-print_type(data, 'Local', :local, widths)
-print_type(data, 'Remote', :remote, widths)
-print_type(data, 'Tracked', :tracked, widths)
-print_type(data, '', :footer, widths)
+columns = terminal_width
+# The wide table adds a three-cell separator for each column.
+table_width = widths.values.sum + 3 * widths.size
+if columns && columns < table_width
+  print_compact(data, columns)
+else
+  print_type(data, '', :header, widths)
+  print_type(data, 'Local', :local, widths)
+  print_type(data, 'Remote', :remote, widths)
+  print_type(data, 'Tracked', :tracked, widths)
+  print_type(data, '', :footer, widths)
+end
