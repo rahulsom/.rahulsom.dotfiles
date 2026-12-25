@@ -1,0 +1,54 @@
+diff --git a/defaults/install.homebrew-tap b/defaults/install.homebrew-tap
+deleted file mode 100644
+index 2d2d31d..0000000
+--- a/defaults/install.homebrew-tap
++++ /dev/null
+@@ -1 +0,0 @@
+-homebrew/cask-versions
+\ No newline at end of file
+diff --git a/lib/homebrew.zsh b/lib/homebrew.zsh
+index 148a5c8..3d4e2f1 100644
+--- a/lib/homebrew.zsh
++++ b/lib/homebrew.zsh
+@@ -10,7 +10,7 @@ function brew_install_formulas() {
+   casks=$(dotfiles_find install.homebrew-cask)
+   if [ -n "$casks" ]; then
+     brew_check_and_install
+-    brew_installed=$(brew cask ls --versions 2> /dev/null)
++    brew_installed=$(brew list --cask --versions 2> /dev/null)
+     for file in `dotfiles_find install.homebrew-cask`; do
+       brew_install "$file" cask
+     done
+@@ -27,5 +27,5 @@ function brew_install() {
+   if [ -z "$2" ]; then
+-    brew_command="brew"
++    brew_command="brew install"
+   else
+-    brew_command="brew $2"
++    brew_command="brew install --cask"
+   fi
+@@ -44,5 +44,5 @@ function brew_install() {
+   missing_formulas=$(echo "$missing_formulas" | xargs)
+   if [ ! -z "$missing_formulas" ]; then
+-    run "installing from $file ($(echo "$missing_formulas" | sed -e :a -e '$!N; s/\n/, /; ta'))" "eval $brew_command install $missing_formulas"
++    run "installing from $file ($(echo "$missing_formulas" | sed -e :a -e '$!N; s/\n/, /; ta'))" "eval $brew_command $missing_formulas"
+   fi
+ }
+@@ -62,9 +62,14 @@ function brew_upgrade() {
+ function brew_upgrade() {
+   if type brew > /dev/null; then
+-    brew="brew $1"
+-    outdated=$(eval $brew outdated | sed -e :a -e '$!N; s/\n/, /; ta')
++    if [ "$1" = "cask" ]; then
++      outdated=$(brew outdated --cask | sed -e :a -e '$!N; s/\n/, /; ta')
++      brew="brew upgrade --cask"
++    else
++      outdated=$(brew outdated | sed -e :a -e '$!N; s/\n/, /; ta')
++      brew="brew upgrade"
++    fi
+     if [ -n "$outdated" ]; then
+-      run "upgrading $brew ($outdated)" "$brew upgrade"
++      run "upgrading $brew ($outdated)" "$brew"
+     fi
+   fi
+ }
